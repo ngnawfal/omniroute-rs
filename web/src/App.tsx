@@ -17,6 +17,7 @@ import { OAuthPage } from "./pages/OAuthPage";
 import { SecurityPage } from "./pages/SecurityPage";
 import { OptimizationPage } from "./pages/OptimizationPage";
 import { MitmPage } from "./pages/MitmPage";
+import { AcpPage } from "./pages/AcpPage";
 import { A2APage } from "./pages/A2APage";
 import { MemorySkillsPage } from "./pages/MemorySkillsPage";
 import { DatabasePage } from "./pages/DatabasePage";
@@ -49,6 +50,7 @@ const VALID_TABS: readonly NavTab[] = [
   "security",
   "optimization",
   "mitm",
+  "acp",
   "a2a",
   "memory",
   "database",
@@ -431,6 +433,7 @@ export default function App() {
             {activeTab === "combos" && (
               <CombosPage
                 combos={combos}
+                credentials={credentials}
                 strategies={strategies}
                 isDark={isDark}
                 onRefresh={() => void refreshAll()}
@@ -482,6 +485,7 @@ export default function App() {
                 onToast={addToast}
               />
             )}
+            {activeTab === "acp" && <AcpPage isDark={isDark} onToast={addToast} />}
             {activeTab === "a2a" && (
               <A2APage
                 tasks={a2aTasks}

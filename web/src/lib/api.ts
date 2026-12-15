@@ -182,11 +182,22 @@ export interface CredentialItem {
   provider_specific_json?: Record<string, any>;
 }
 
+export interface ComboStepItem {
+  provider: string;
+  model: string;
+  weight?: number;
+  fallback_only?: boolean;
+  connection_id?: string | null;
+}
+
 export interface ComboItem {
   id: string;
   name: string;
   strategy: string;
-  models: Array<{ provider: string; model: string; weight?: number }>;
+  auto_strategy?: string;
+  enabled?: boolean;
+  config?: Record<string, any>;
+  models: ComboStepItem[];
 }
 
 export interface GamificationStatus {
