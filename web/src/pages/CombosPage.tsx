@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   GitBranch,
   Plus,
@@ -11,6 +11,7 @@ import {
   ChevronDown,
   Copy,
   Check,
+  Keyboard,
 } from "lucide-react";
 import {
   Card,
@@ -27,10 +28,12 @@ import {
 } from "@/components/ui/primitives";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import {
+  api,
   apiDelete,
   apiPost,
   type ComboItem,
   type CredentialItem,
+  type ProviderSummary,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
@@ -40,7 +43,11 @@ interface StepDraft {
   weight: string;
   fallback_only: boolean;
   connection_id?: string | null;
+  customProvider?: boolean;
+  customModel?: boolean;
 }
+
+const CUSTOM_VALUE = "__custom__";
 
 const DEFAULT_STEPS: StepDraft[] = [
   { provider: "agy-acp", model: "claude-sonnet-4-6", weight: "1", fallback_only: false },
@@ -71,50 +78,170 @@ export function CombosPage({
   const [steps, setSteps] = useState<StepDraft[]>(DEFAULT_STEPS);
   const [saving, setSaving] = useState(false);
 
+  const [allProviders, setAllProviders] = useState<ProviderSummary[]>([]);
+  const [fetchedModels, setFetchedModels] = useState<Record<string, string[]>>({});
+  const fetchingRef = useRef<Set<string>>(new Set());
+
   const [simModel, setSimModel] = useState(() => combos[0]?.name || "combo-pecut");
   const [simStrat, setSimStrat] = useState("");
   const [simResult, setSimResult] = useState<any>(null);
 
-  // Build provider & per-provider model autocomplete lists from configured credentials + existing combos
-  const providerSuggestions = useMemo(() => {
-    const set = new Set<string>();
-    for (const c of credentials) {
-      if (c.provider) set.add(c.provider);
-    }
-    for (const combo of combos) {
-      for (const s of combo.models || []) {
-        if (s.provider) set.add(s.provider);
+  // Load full provider catalog (including all custom & configured providers)
+  useEffect(() => {
+    let alive = true;
+    api<{ providers: ProviderSummary[] }>("/api/providers?limit=500").then((res) => {
+      if (alive && res.ok && Array.isArray(res.data?.providers)) {
+        setAllProviders(res.data.providers);
       }
-    }
-    return Array.from(set).sort();
-  }, [credentials, combos]);
-
-  const modelsByProvider = useMemo(() => {
-    const map = new Map<string, Set<string>>();
-    const add = (p: string, m: string) => {
-      if (!p || !m) return;
-      let s = map.get(p);
-      if (!s) {
-        s = new Set<string>();
-        map.set(p, s);
-      }
-      s.add(m);
+    });
+    return () => {
+      alive = false;
     };
-    for (const c of credentials as any[]) {
-      const list: string[] = Array.isArray(c.models) ? c.models : [];
-      for (const m of list) add(c.provider, m);
-      const synced: string[] = Array.isArray(c.provider_specific_json?.synced_models)
-        ? c.provider_specific_json.synced_models
-        : [];
-      for (const m of synced) add(c.provider, m);
-    }
-    for (const combo of combos) {
-      for (const s of combo.models || []) {
-        add(s.provider, s.model);
+  }, [credentials.length]);
+
+  // Fetch models for a provider on-demand (merges catalog model_specs + custom models)
+  const ensureProviderModels = useCallback(
+    async (providerId: string) => {
+      const pid = providerId.trim();
+      if (!pid || fetchingRef.current.has(pid)) return;
+      fetchingRef.current.add(pid);
+      try {
+        const [pRes, mRes] = await Promise.all([
+          api<any>(`/api/providers/${encodeURIComponent(pid)}`),
+          api<any>(`/v1/models?provider=${encodeURIComponent(pid)}&limit=500`),
+        ]);
+        const set = new Set<string>();
+        const addModel = (raw: string) => {
+          if (!raw || raw === "*") return;
+          const clean = raw.startsWith(`${pid}/`) ? raw.slice(pid.length + 1) : raw;
+          if (clean) set.add(clean);
+        };
+        if (pRes.ok && pRes.data) {
+          const specs = Array.isArray(pRes.data.model_specs) ? pRes.data.model_specs : [];
+          for (const sp of specs) {
+            if (typeof sp?.id === "string") addModel(sp.id);
+          }
+          const modelsArr = Array.isArray(pRes.data.models) ? pRes.data.models : [];
+          for (const m of modelsArr) {
+            if (typeof m === "string") addModel(m);
+          }
+        }
+        if (mRes.ok && Array.isArray(mRes.data?.data)) {
+          for (const item of mRes.data.data) {
+            if (typeof item?.id === "string") addModel(item.id);
+          }
+        }
+        setFetchedModels((prev) => ({ ...prev, [pid]: Array.from(set) }));
+      } finally {
+        fetchingRef.current.delete(pid);
+      }
+    },
+    []
+  );
+
+  // Trigger model fetch for every provider currently referenced in steps
+  useEffect(() => {
+    for (const s of steps) {
+      const pid = s.provider.trim();
+      if (pid && !(pid in fetchedModels)) {
+        void ensureProviderModels(pid);
       }
     }
-    return map;
-  }, [credentials, combos]);
+  }, [steps, fetchedModels, ensureProviderModels]);
+
+  // Partition providers into Active/Configured (top group) vs Other Catalog Providers
+  const { activeProviders, otherProviders, knownProviderIds } = useMemo(() => {
+    const activeMap = new Map<string, { id: string; label: string; accounts: number }>();
+
+    for (const c of credentials) {
+      if (!c.provider) continue;
+      const existing = activeMap.get(c.provider);
+      if (existing) {
+        if (c.enabled) existing.accounts += 1;
+      } else {
+        activeMap.set(c.provider, {
+          id: c.provider,
+          label: c.label ? `${c.provider} (${c.label})` : c.provider,
+          accounts: c.enabled ? 1 : 0,
+        });
+      }
+    }
+
+    // Also include any provider with configured_accounts > 0 from /api/providers
+    for (const p of allProviders) {
+      if ((p.configured_accounts || 0) > 0 && !activeMap.has(p.id)) {
+        activeMap.set(p.id, {
+          id: p.id,
+          label: p.name && p.name !== p.id ? `${p.id} — ${p.name}` : p.id,
+          accounts: p.configured_accounts,
+        });
+      }
+    }
+
+    const activeList = Array.from(activeMap.values()).sort((a, b) =>
+      a.id.localeCompare(b.id)
+    );
+
+    const otherList = allProviders
+      .filter((p) => !activeMap.has(p.id))
+      .map((p) => ({
+        id: p.id,
+        label: p.name && p.name !== p.id ? `${p.id} — ${p.name}` : p.id,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id));
+
+    const known = new Set<string>([
+      ...activeList.map((x) => x.id),
+      ...otherList.map((x) => x.id),
+    ]);
+
+    return {
+      activeProviders: activeList,
+      otherProviders: otherList,
+      knownProviderIds: known,
+    };
+  }, [credentials, allProviders]);
+
+  // Build combined model list per provider (synced credentials + fetched catalog + combo history)
+  const getModelsForProvider = useCallback(
+    (providerId: string): string[] => {
+      const pid = providerId.trim();
+      if (!pid) return [];
+      const set = new Set<string>();
+      const add = (raw: string) => {
+        if (!raw || raw === "*") return;
+        const clean = raw.startsWith(`${pid}/`) ? raw.slice(pid.length + 1) : raw;
+        if (clean) set.add(clean);
+      };
+
+      // 1. Live models stored directly on credentials (priority order!)
+      for (const c of credentials as any[]) {
+        if (c.provider !== pid) continue;
+        if (Array.isArray(c.models)) {
+          for (const m of c.models) if (typeof m === "string") add(m);
+        }
+        const synced = c.provider_specific_json?.synced_models;
+        if (Array.isArray(synced)) {
+          for (const m of synced) if (typeof m === "string") add(m);
+        }
+      }
+
+      // 2. Models fetched from /api/providers/{pid} + /v1/models
+      for (const m of fetchedModels[pid] || []) {
+        add(m);
+      }
+
+      // 3. Any model previously used in existing combos for this provider
+      for (const combo of combos) {
+        for (const s of combo.models || []) {
+          if (s.provider === pid) add(s.model);
+        }
+      }
+
+      return Array.from(set);
+    },
+    [credentials, fetchedModels, combos]
+  );
 
   const resetForm = () => {
     setEditingId(null);
@@ -137,8 +264,17 @@ export function CombosPage({
             weight: String(m.weight ?? 1),
             fallback_only: !!m.fallback_only,
             connection_id: m.connection_id ?? null,
+            customProvider: false,
+            customModel: false,
           }))
-        : [{ provider: "", model: "", weight: "1", fallback_only: false }]
+        : [
+            {
+              provider: activeProviders[0]?.id || "",
+              model: "",
+              weight: "1",
+              fallback_only: false,
+            },
+          ]
     );
     editorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
@@ -170,6 +306,35 @@ export function CombosPage({
       copy.splice(target, 0, item);
       return copy;
     });
+  };
+
+  const handleProviderSelect = (idx: number, nextVal: string) => {
+    if (nextVal === CUSTOM_VALUE) {
+      setSteps((prev) =>
+        prev.map((x, i) =>
+          i === idx
+            ? { ...x, provider: "", model: "", connection_id: null, customProvider: true, customModel: true }
+            : x
+        )
+      );
+      return;
+    }
+    void ensureProviderModels(nextVal);
+    const knownModels = getModelsForProvider(nextVal);
+    setSteps((prev) =>
+      prev.map((x, i) =>
+        i === idx
+          ? {
+              ...x,
+              provider: nextVal,
+              model: knownModels[0] || "",
+              connection_id: null,
+              customProvider: false,
+              customModel: knownModels.length === 0,
+            }
+          : x
+      )
+    );
   };
 
   const saveCombo = async () => {
@@ -205,7 +370,10 @@ export function CombosPage({
     if (r.ok) {
       const wasEditing = !!editingId;
       resetForm();
-      onToast(wasEditing ? `Combo "${name.trim()}" updated` : `Combo "${name.trim()}" created`, "success");
+      onToast(
+        wasEditing ? `Combo "${name.trim()}" updated` : `Combo "${name.trim()}" created`,
+        "success"
+      );
       onRefresh();
     } else {
       onToast(r.error || "Failed to save combo", "error");
@@ -264,13 +432,6 @@ export function CombosPage({
         badge={<Badge variant="accent">{strategies.length || 22} strategies</Badge>}
       />
 
-      {/* Shared provider datalist */}
-      <datalist id="combo-provider-suggestions">
-        {providerSuggestions.map((p) => (
-          <option key={p} value={p} />
-        ))}
-      </datalist>
-
       <div ref={editorRef} className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {/* Combo Builder / Editor */}
         <Card className={cn(editingId && "border-accent/50")}>
@@ -282,9 +443,7 @@ export function CombosPage({
               </CardTitle>
             </div>
             <div className="flex items-center gap-2">
-              {editingId && (
-                <Badge variant="accent">Editing</Badge>
-              )}
+              {editingId && <Badge variant="accent">Editing</Badge>}
               {editingId && (
                 <Button variant="ghost" size="sm" onClick={resetForm}>
                   <X className="h-3.5 w-3.5" />
@@ -335,10 +494,12 @@ export function CombosPage({
 
               <div className="space-y-2">
                 {steps.map((s, idx) => {
-                  const modelListId = `combo-models-${idx}`;
-                  const modelOptions = Array.from(
-                    modelsByProvider.get(s.provider.trim()) || []
-                  );
+                  const providerKnown =
+                    !s.customProvider && (s.provider === "" || knownProviderIds.has(s.provider));
+                  const modelOptions = getModelsForProvider(s.provider);
+                  const showModelSelect = !s.customModel && modelOptions.length > 0;
+                  const modelInOptions = modelOptions.includes(s.model);
+
                   return (
                     <div
                       key={idx}
@@ -369,39 +530,137 @@ export function CombosPage({
                         <ProviderIcon providerId={s.provider || "openai"} size={16} isDark={isDark} />
                       </div>
 
-                      <Input
-                        list="combo-provider-suggestions"
-                        value={s.provider}
-                        onChange={(e) =>
-                          setSteps((prev) =>
-                            prev.map((x, i) =>
-                              i === idx
-                                ? { ...x, provider: e.target.value, connection_id: null }
-                                : x
-                            )
-                          )
-                        }
-                        placeholder="provider"
-                        className="h-8 w-28 font-mono text-xs"
-                      />
+                      {/* Provider Selector (Active / Configured always shown on top!) */}
+                      {providerKnown ? (
+                        <Select
+                          value={s.provider}
+                          onChange={(e) => handleProviderSelect(idx, e.target.value)}
+                          className="h-8 w-36 shrink-0 font-mono text-xs"
+                          title="Select provider"
+                        >
+                          {!s.provider && <option value="">Select provider…</option>}
+                          {activeProviders.length > 0 && (
+                            <optgroup label={`Active / Configured (${activeProviders.length})`}>
+                              {activeProviders.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.id}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {otherProviders.length > 0 && (
+                            <optgroup label="All Providers">
+                              {otherProviders.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.id}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          <option value={CUSTOM_VALUE}>+ Custom provider…</option>
+                        </Select>
+                      ) : (
+                        <div className="flex w-36 shrink-0 items-center gap-1">
+                          <Input
+                            value={s.provider}
+                            onChange={(e) =>
+                              setSteps((prev) =>
+                                prev.map((x, i) =>
+                                  i === idx
+                                    ? { ...x, provider: e.target.value, connection_id: null }
+                                    : x
+                                )
+                              )
+                            }
+                            placeholder="provider-id"
+                            className="h-8 flex-1 font-mono text-xs"
+                          />
+                          <button
+                            type="button"
+                            title="Back to provider list"
+                            onClick={() =>
+                              setSteps((prev) =>
+                                prev.map((x, i) =>
+                                  i === idx
+                                    ? {
+                                        ...x,
+                                        provider: activeProviders[0]?.id || "",
+                                        customProvider: false,
+                                      }
+                                    : x
+                                )
+                              )
+                            }
+                            className="rounded p-1 text-fg-muted hover:bg-surface-muted hover:text-fg cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      )}
 
-                      <Input
-                        list={modelOptions.length ? modelListId : undefined}
-                        value={s.model}
-                        onChange={(e) =>
-                          setSteps((prev) =>
-                            prev.map((x, i) => (i === idx ? { ...x, model: e.target.value } : x))
-                          )
-                        }
-                        placeholder="model-id"
-                        className="h-8 min-w-[140px] flex-1 font-mono text-xs"
-                      />
-                      {modelOptions.length > 0 && (
-                        <datalist id={modelListId}>
+                      {/* Model Selector (dropdown of live/catalog models OR free-text input) */}
+                      {showModelSelect ? (
+                        <Select
+                          value={modelInOptions ? s.model : s.model || ""}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === CUSTOM_VALUE) {
+                              setSteps((prev) =>
+                                prev.map((x, i) =>
+                                  i === idx ? { ...x, customModel: true } : x
+                                )
+                              );
+                            } else {
+                              setSteps((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, model: val } : x))
+                              );
+                            }
+                          }}
+                          className="h-8 min-w-[150px] flex-1 font-mono text-xs"
+                          title="Select model"
+                        >
+                          {!s.model && <option value="">Select model…</option>}
+                          {s.model && !modelInOptions && (
+                            <option value={s.model}>{s.model}</option>
+                          )}
                           {modelOptions.map((m) => (
-                            <option key={m} value={m} />
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
                           ))}
-                        </datalist>
+                          <option value={CUSTOM_VALUE}>+ Type custom model ID…</option>
+                        </Select>
+                      ) : (
+                        <div className="flex min-w-[150px] flex-1 items-center gap-1">
+                          <Input
+                            value={s.model}
+                            onChange={(e) =>
+                              setSteps((prev) =>
+                                prev.map((x, i) =>
+                                  i === idx ? { ...x, model: e.target.value } : x
+                                )
+                              )
+                            }
+                            placeholder="model-id"
+                            className="h-8 flex-1 font-mono text-xs"
+                          />
+                          {modelOptions.length > 0 && (
+                            <button
+                              type="button"
+                              title="Pick from model dropdown"
+                              onClick={() =>
+                                setSteps((prev) =>
+                                  prev.map((x, i) =>
+                                    i === idx ? { ...x, customModel: false } : x
+                                  )
+                                )
+                              }
+                              className="rounded p-1 text-fg-muted hover:bg-surface-muted hover:text-fg cursor-pointer"
+                            >
+                              <Keyboard className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       )}
 
                       <Input
@@ -414,7 +673,7 @@ export function CombosPage({
                             prev.map((x, i) => (i === idx ? { ...x, weight: e.target.value } : x))
                           )
                         }
-                        className="h-8 w-14 font-mono text-xs"
+                        className="h-8 w-14 shrink-0 font-mono text-xs"
                         title="Weight"
                       />
 
@@ -456,17 +715,25 @@ export function CombosPage({
               <Button
                 variant="default"
                 size="sm"
-                onClick={() =>
+                onClick={() => {
+                  const defaultProv =
+                    activeProviders.find((p) => !steps.some((s) => s.provider === p.id))?.id ||
+                    activeProviders[0]?.id ||
+                    "";
+                  const defaultModels = defaultProv ? getModelsForProvider(defaultProv) : [];
+                  if (defaultProv) void ensureProviderModels(defaultProv);
                   setSteps((prev) => [
                     ...prev,
                     {
-                      provider: providerSuggestions[0] || "openai",
-                      model: "",
+                      provider: defaultProv,
+                      model: defaultModels[0] || "",
                       weight: "1",
                       fallback_only: prev.length > 0,
+                      customProvider: false,
+                      customModel: false,
                     },
-                  ])
-                }
+                  ]);
+                }}
               >
                 <Plus className="h-3.5 w-3.5" />
                 Add Target Step
