@@ -284,6 +284,41 @@ pub async fn upsert_credential(
     if let Err(resp) = crate::part_a::authorize_management(&state, &headers) {
         return resp;
     }
+    // If the user supplied a custom Base URL for a provider ID that is not yet in the
+    // catalog (or is already a custom provider), automatically register/update it in
+    // `custom_providers` and reload the catalog so Combos, Playground & /v1/* route it immediately.
+    if !body.base_urls.is_empty() {
+        let in_catalog = {
+            let cat = state.catalog.read().unwrap();
+            cat.find(&body.provider).is_some()
+        };
+        let is_custom = state
+            .store
+            .list_custom_providers()
+            .map(|list| list.iter().any(|p| p.id.eq_ignore_ascii_case(&body.provider)))
+            .unwrap_or(false);
+        if !in_catalog || is_custom {
+            let format = match body.auth_type.as_str() {
+                "x-api-key" => "claude",
+                "x-goog-api-key" => "gemini",
+                _ => "openai",
+            };
+            let chat_path = match format {
+                "claude" => "/v1/messages",
+                "gemini" => "",
+                _ => "/chat/completions",
+            };
+            let _ = state.store.upsert_custom_provider(
+                &body.provider,
+                &body.base_urls,
+                &body.auth_type,
+                chat_path,
+                format,
+                &body.models,
+            );
+            let _ = state.reload_catalog();
+        }
+    }
     match state.store.upsert_credential_full(&body) {
         Ok(()) => json_status(
             StatusCode::CREATED,

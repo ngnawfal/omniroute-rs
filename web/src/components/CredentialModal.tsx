@@ -26,6 +26,7 @@ export function CredentialModal({
   const [authType, setAuthType] = useState("bearer");
   const [label, setLabel] = useState("");
   const [customUrl, setCustomUrl] = useState("");
+  const [modelsText, setModelsText] = useState("");
   const [proxyUrl, setProxyUrl] = useState("");
   const [psjText, setPsjText] = useState("");
   const [saving, setSaving] = useState(false);
@@ -38,13 +39,16 @@ export function CredentialModal({
       setAuthType(initialProvider === "anthropic" ? "x-api-key" : initialProvider === "azure" ? "api-key" : "bearer");
       setLabel("");
       setCustomUrl("");
+      setModelsText("");
       setProxyUrl("");
       setPsjText("");
     }
   }, [open, initialProvider]);
 
   const handleSave = async () => {
-    if (!provider.trim()) {
+    const provId = provider.trim();
+    const cid = connId.trim() || "default";
+    if (!provId) {
       onToast("Provider ID is required", "error");
       return;
     }
@@ -60,20 +64,32 @@ export function CredentialModal({
     if (proxyUrl.trim()) {
       psj.proxy_url = proxyUrl.trim();
     }
+    const parsedModels = modelsText
+      .split(/[,\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
     setSaving(true);
     const res = await apiPost("/api/providers/credentials", {
-      provider: provider.trim(),
-      connection_id: connId.trim() || "default",
+      provider: provId,
+      connection_id: cid,
       auth_type: authType,
-      api_key: apiKey,
+      api_key: apiKey.trim(),
       base_urls: customUrl.trim() ? [customUrl.trim()] : [],
-      models: [],
+      models: parsedModels,
       label: label.trim(),
       provider_specific_json: psj,
     });
+    if (res.ok && customUrl.trim()) {
+      // Best-effort live /v1/models auto-sync right after registering custom provider
+      await apiPost(
+        `/api/providers/${encodeURIComponent(provId)}/${encodeURIComponent(cid)}/sync-models`,
+        {}
+      );
+    }
     setSaving(false);
     if (res.ok) {
-      onToast(`Credential saved for ${provider.trim()}`, "success");
+      onToast(`Credential saved for ${provId}`, "success");
       onSaved();
       onClose();
     } else {
@@ -140,8 +156,20 @@ export function CredentialModal({
           </div>
           <div className="space-y-1">
             <label className="text-xs font-medium text-fg">Custom Base URL (optional)</label>
-            <Input value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="https://..." />
+            <Input value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="https://example.com/v1" />
           </div>
+        </div>
+
+        <div className="space-y-1">
+          <label className="text-xs font-medium text-fg">
+            Model IDs (optional, comma-separated — auto-synced from <code className="font-mono">/models</code> when Base URL is set)
+          </label>
+          <Input
+            value={modelsText}
+            onChange={(e) => setModelsText(e.target.value)}
+            placeholder="deepseek-v4.1-flash-free, gpt-4o"
+            className="font-mono text-xs"
+          />
         </div>
 
         <div className="space-y-1">
